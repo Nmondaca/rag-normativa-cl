@@ -1,0 +1,81 @@
+"""Pruebas del generador con un cliente de Anthropic simulado (sin llamadas reales ni costo)."""
+
+import json
+from types import SimpleNamespace
+
+from rag.answer import armar_mensaje, generar
+from rag.retriever import Resultado
+
+
+def _frag(i: int) -> Resultado:
+    return Resultado(
+        i,
+        f"ncg_{i}_2020",
+        "NCG",
+        i,
+        2020,
+        f"TÍTULO {i}",
+        "https://x.pdf",
+        None,
+        1,
+        1,
+        "ctx",
+        f"texto {i}",
+        0.0,
+    )
+
+
+class _ClienteFalso:
+    def __init__(self, salida: dict, stop_reason: str = "end_turn"):
+        self.salida = salida
+        self.stop_reason = stop_reason
+        self.llamadas: list[dict] = []
+        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+
+    def _create(self, **kwargs):
+        self.llamadas.append(kwargs)
+        return SimpleNamespace(
+            stop_reason=self.stop_reason,
+            model=kwargs["model"],
+            usage=SimpleNamespace(input_tokens=1000, output_tokens=100),
+            content=[SimpleNamespace(type="text", text=json.dumps(self.salida))],
+        )
+
+
+def test_mensaje_numera_los_fragmentos():
+    msg = armar_mensaje("¿Qué plazo?", [_frag(1), _frag(2)])
+    assert '<fragmento id="1">' in msg
+    assert '<fragmento id="2">' in msg
+    assert msg.endswith("Pregunta: ¿Qué plazo?")
+
+
+def test_descarta_citas_a_fragmentos_inexistentes():
+    cliente = _ClienteFalso({"respuesta": "Según [2] y [9].", "citas": [2, 9], "abstencion": False})
+    r = generar("¿Qué plazo?", [_frag(1), _frag(2)], client=cliente)
+    assert [c.chunk_id for c in r.citas] == [2]
+    assert r.citas_invalidas == [9]
+    assert not r.abstencion
+    assert r.costo_usd > 0
+    pedido = cliente.llamadas[0]
+    assert pedido["output_config"]["format"]["type"] == "json_schema"
+    assert pedido["fallbacks"] == "default"
+
+
+def test_abstencion():
+    cliente = _ClienteFalso({"respuesta": "No aparece.", "citas": [], "abstencion": True})
+    r = generar("¿Algo fuera del corpus?", [_frag(1)], client=cliente)
+    assert r.abstencion
+    assert r.citas == []
+
+
+def test_sin_fragmentos_no_llama_al_modelo():
+    cliente = _ClienteFalso({})
+    r = generar("¿?", [], client=cliente)
+    assert r.abstencion
+    assert cliente.llamadas == []
+
+
+def test_rechazo_del_modelo_se_trata_como_abstencion():
+    cliente = _ClienteFalso({}, stop_reason="refusal")
+    r = generar("¿?", [_frag(1)], client=cliente)
+    assert r.abstencion

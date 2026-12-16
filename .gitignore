@@ -1,0 +1,21 @@
+# Secretos
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Datos descargados y cachés de modelos
+data/
+.cache/
+
+# Airflow
+logs/
+
+# Sistema
+.DS_Store
+Thumbs.db
+.vscode/
