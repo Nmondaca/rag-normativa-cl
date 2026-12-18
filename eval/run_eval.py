@@ -12,6 +12,8 @@ Formato de cada línea de preguntas.jsonl:
     {"id": "q01", "pregunta": "...", "docs": ["ncg_577_2026"], "paginas": [5],
      "respuesta": "respuesta de referencia", "sin_respuesta": false}
 `paginas` es opcional: si está, un acierto exige el documento y una de esas páginas.
+Las líneas que empiezan con // se ignoran. Ver la plantilla eval/preguntas.ejemplo.jsonl.
+El archivo se valida al cargarlo (ids únicos, campos obligatorios) para no medir sobre datos rotos.
 """
 
 from __future__ import annotations
@@ -41,22 +43,53 @@ class Pregunta:
     sin_respuesta: bool
 
 
+def _validar(d: object, num_linea: int, ids: set[str]) -> Pregunta:
+    def error(msg: str) -> ValueError:
+        return ValueError(f"preguntas.jsonl, línea {num_linea}: {msg}")
+
+    if not isinstance(d, dict):
+        raise error("cada línea debe ser un objeto JSON")
+    for campo in ("id", "pregunta"):
+        if not isinstance(d.get(campo), str) or not d[campo].strip():
+            raise error(f"falta `{campo}` (texto no vacío)")
+    if d["id"] in ids:
+        raise error(f"id repetido: {d['id']}")
+    sin_respuesta = d.get("sin_respuesta", False)
+    if not isinstance(sin_respuesta, bool):
+        raise error("`sin_respuesta` debe ser true o false")
+    docs, paginas = d.get("docs", []), d.get("paginas", [])
+    if not isinstance(docs, list) or not all(isinstance(x, str) for x in docs):
+        raise error("`docs` debe ser una lista de doc_id")
+    if not isinstance(paginas, list) or not all(
+        isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in paginas
+    ):
+        raise error("`paginas` debe ser una lista de enteros positivos")
+    if not sin_respuesta and not docs:
+        raise error("una pregunta con respuesta necesita al menos un documento en `docs`")
+    return Pregunta(
+        d["id"], d["pregunta"], tuple(docs), tuple(paginas), d.get("respuesta", ""), sin_respuesta
+    )
+
+
 def cargar_preguntas(ruta: Path = DIR_EVAL / "preguntas.jsonl") -> list[Pregunta]:
-    preguntas = []
-    for linea in ruta.read_text(encoding="utf-8").splitlines():
+    if not ruta.exists():
+        raise FileNotFoundError(
+            f"No existe {ruta}. Cópialo desde eval/preguntas.ejemplo.jsonl y escribe las preguntas."
+        )
+    preguntas: list[Pregunta] = []
+    ids: set[str] = set()
+    for num, linea in enumerate(ruta.read_text(encoding="utf-8").splitlines(), start=1):
         if not linea.strip() or linea.lstrip().startswith("//"):
             continue
-        d = json.loads(linea)
-        preguntas.append(
-            Pregunta(
-                d["id"],
-                d["pregunta"],
-                tuple(d.get("docs", [])),
-                tuple(d.get("paginas", [])),
-                d.get("respuesta", ""),
-                bool(d.get("sin_respuesta", False)),
-            )
-        )
+        try:
+            d = json.loads(linea)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"preguntas.jsonl, línea {num}: JSON inválido ({exc.msg})") from exc
+        p = _validar(d, num, ids)
+        ids.add(p.id)
+        preguntas.append(p)
+    if not preguntas:
+        raise ValueError(f"{ruta} no tiene preguntas (solo comentarios o líneas vacías)")
     return preguntas
 
 
@@ -180,6 +213,7 @@ def evaluar_respuestas(
             "fiel": None,
             "respuesta": r.texto,
             "citas": [c.referencia for c in r.citas],
+            "citas_invalidas": r.citas_invalidas,
         }
         if not p.sin_respuesta and not r.abstencion:
             fila["cita_correcta"] = any(es_relevante(c, p) for c in r.citas)
@@ -222,9 +256,10 @@ def main() -> None:
     parser.add_argument("--modo", default="hibrido", choices=["vectorial", "lexico", "hibrido"])
     parser.add_argument("--sin-rerank", action="store_true")
     parser.add_argument("--k", type=int, default=8)
+    parser.add_argument("--preguntas", type=Path, default=DIR_EVAL / "preguntas.jsonl")
     args = parser.parse_args()
 
-    preguntas = cargar_preguntas()
+    preguntas = cargar_preguntas(args.preguntas)
     marca = datetime.now().strftime("%Y%m%d_%H%M")
     salida = DIR_EVAL / "resultados"
     salida.mkdir(exist_ok=True)

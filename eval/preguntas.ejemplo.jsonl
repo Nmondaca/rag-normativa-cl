@@ -1,0 +1,15 @@
+// Plantilla del conjunto de evaluación. Copiar a eval/preguntas.jsonl y reemplazar los ejemplos.
+// Una pregunta por línea en JSON. Las líneas que empiezan con // se ignoran.
+// Las preguntas y respuestas de referencia deben escribirse y revisarse a mano contra la norma:
+// los ejemplos de abajo solo muestran el formato y NO son respuestas verificadas.
+//
+// Campos:
+//   id            texto único (q01, q02, ...)
+//   pregunta      como la escribiría un usuario
+//   docs          doc_id de las normas que la responden (nombre del PDF, p. ej. ncg_577_2026)
+//   paginas       opcional: páginas donde está la respuesta (un acierto exige doc y página)
+//   respuesta     respuesta de referencia, en pocas líneas
+//   sin_respuesta true si el corpus no la responde (mide la abstención); docs puede ir vacío
+//
+// {"id": "q01", "pregunta": "<pregunta sobre una NCG del corpus>", "docs": ["ncg_<numero>_<anio>"], "paginas": [1], "respuesta": "<respuesta revisada>", "sin_respuesta": false}
+// {"id": "q02", "pregunta": "<pregunta que la normativa de seguros no responde>", "docs": [], "respuesta": "", "sin_respuesta": true}

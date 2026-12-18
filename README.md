@@ -42,6 +42,16 @@ flowchart LR
 | **Embeddings y re-ranking locales** | Sin costo por uso |
 | **Salida JSON con esquema** y validación de citas | Se descarta toda cita a un fragmento que no se entregó al modelo |
 | **Sin LangChain** | El flujo es corto y así cada paso queda explícito y se puede probar |
+| **Citas por número de fragmento** | La lista de fuentes conserva el `[n]` que usa el texto, y las referencias `[n]` del texto se unen con la lista `citas` del JSON para no perder respaldo |
+| **Reintentos con espera exponencial** | Descargas: hasta 3 reintentos ante timeouts, 429 y 5xx, respetando `Retry-After`; un 404 falla de inmediato. Claude: 4 reintentos del SDK y timeout de 120 s. Una salida truncada o mal formada se trata como abstención, no como error |
+| **`hnsw.ef_search` según k** | El índice HNSW filtra después de recorrer el grafo; con el valor por defecto (40) y el filtro por estrategia, pedir 30 candidatos puede devolver menos. Se usa `max(100, 4k)` solo en la transacción de la consulta |
+
+### Decisiones del 18-12-2026 y alternativas descartadas
+
+- **`ef_search` fijo por consulta en vez de `hnsw.iterative_scan`.** El escaneo iterativo de pgvector 0.8 resuelve el mismo problema, pero la imagen `pgvector/pgvector:pg16` no fija la versión y en una versión anterior el parámetro no existe. Subir `ef_search` funciona en todas las versiones con HNSW; cuesta algo de latencia, despreciable con ~10 mil fragmentos. Cuando la imagen se fije en 0.8 o más, conviene cambiar a `iterative_scan = relaxed_order`.
+- **Reintentos propios con httpx en vez de una librería (tenacity).** Son unas 20 líneas y evitan una dependencia; la pausa de 2 s entre solicitudes se mantiene también entre reintentos.
+- **Salida inválida del modelo → abstención.** Alternativa: reintentar la llamada. Se descartó porque duplica el costo y con salida estructurada el caso es raro; queda registrado en el log.
+- **Plantilla de evaluación solo con comentarios.** Las preguntas y respuestas de referencia deben escribirse y revisarse a mano contra la norma; la plantilla muestra el formato y el cargador valida ids únicos y campos obligatorios.
 
 ## Cómo ejecutarlo
 
@@ -70,7 +80,7 @@ uv run ruff check . && uv run pytest               # no necesitan base de datos 
 - **Recuperación:** hit rate@k y MRR para cada combinación de fragmentación, modo de búsqueda y re-ranking.
 - **Respuestas:** cita correcta, abstención correcta, fidelidad (con un LLM como juez) y costo.
 
-Requiere un archivo `eval/preguntas.jsonl` con preguntas revisadas a mano, que todavía no está hecho. Por eso **aún no hay métricas publicadas**.
+Requiere un archivo `eval/preguntas.jsonl` con preguntas revisadas a mano, que todavía no está hecho. Por eso **aún no hay métricas publicadas**. El formato está en [`eval/preguntas.ejemplo.jsonl`](eval/preguntas.ejemplo.jsonl) (copiar y completar); el archivo se valida al cargarlo y se puede usar otro con `--preguntas ruta.jsonl`.
 
 ## Estado
 
@@ -81,7 +91,7 @@ Requiere un archivo `eval/preguntas.jsonl` con preguntas revisadas a mano, que t
 | Embeddings e indexación | Carga parcial: cerca de 50 de las 101 normas con texto |
 | Búsqueda híbrida con re-ranking | Implementada |
 | Respuestas con citas y abstención | Implementadas; falta probarlas con la API real |
-| Evaluación | Script listo; faltan las preguntas y los resultados |
+| Evaluación | Script y plantilla validada listos; faltan las preguntas y los resultados |
 | DAG de Airflow | Escrito; falta ejecutarlo |
 
 **Próximos pasos:** terminar la carga, escribir entre 30 y 50 preguntas de evaluación, publicar las métricas y agregar OCR.
