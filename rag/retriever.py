@@ -4,22 +4,37 @@ La búsqueda léxica usa `ts_rank_cd` sobre un tsvector en español sin tildes. 
 pero cumple el mismo papel (premiar términos raros y exactos como "NCG 152" o "rentas
 vitalicias") sin sacar los datos de Postgres. La fusión híbrida usa Reciprocal Rank Fusion (RRF),
 que combina rankings sin tener que calibrar las escalas de los puntajes.
+
+El índice HNSW filtra *después* de recorrer el grafo: con `hnsw.ef_search` por defecto (40) y el
+filtro por estrategia de chunking (la mitad de las filas) una búsqueda de 30 candidatos puede
+devolver menos de 30. Por eso cada consulta vectorial sube `ef_search` según k, solo dentro de su
+transacción (`set_config(..., true)`).
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Literal
 
+import numpy as np
 import psycopg
 
 from core.config import RAIZ, get_config
 from core.db import conectar
 from ingestion.embed import get_embedder
 
+log = logging.getLogger(__name__)
+
 Modo = Literal["vectorial", "lexico", "hibrido"]
 RRF_K = 60
+EF_SEARCH_MIN, EF_SEARCH_MAX = 100, 1000  # rango que acepta pgvector: 1..1000
+
+
+def ef_search(k: int) -> int:
+    """ef_search para pedir k vecinos con filtros: holgura de 4x, acotada al rango de pgvector."""
+    return max(EF_SEARCH_MIN, min(EF_SEARCH_MAX, 4 * k))
 
 
 @dataclass(frozen=True)
@@ -67,15 +82,23 @@ _COLUMNAS = """
 _FILTRO = "c.estrategia = %(estrategia)s AND (d.vigente OR NOT %(solo_vigentes)s)"
 
 
-def _filas(sql: str, params: dict) -> list[Resultado]:
+def _filas(sql: str, params: dict, ef: int | None = None) -> list[Resultado]:
     with conectar() as conn:
+        if ef is not None:  # is_local=true: vale solo para esta transacción
+            conn.execute("SELECT set_config('hnsw.ef_search', %s, true)", (str(ef),))
         return [Resultado(*fila) for fila in conn.execute(sql, params).fetchall()]
+
+
+@lru_cache(maxsize=512)
+def _vector_consulta(pregunta: str) -> np.ndarray:
+    """Embedding de la pregunta. Se cachea: la evaluación repite cada pregunta en varios modos."""
+    return get_embedder().consulta(pregunta)
 
 
 def buscar_vectorial(
     pregunta: str, k: int, estrategia: str, solo_vigentes: bool = True
 ) -> list[Resultado]:
-    vector = get_embedder().consulta(pregunta)
+    vector = _vector_consulta(pregunta)
     sql = f"""
         SELECT {_COLUMNAS}, 1 - (c.embedding <=> %(v)s) AS puntaje
         FROM chunks c JOIN documentos d USING (doc_id)
@@ -84,7 +107,7 @@ def buscar_vectorial(
         LIMIT %(k)s
     """
     params = {"v": vector, "k": k, "estrategia": estrategia, "solo_vigentes": solo_vigentes}
-    return _filas(sql, params)
+    return _filas(sql, params, ef=ef_search(k))
 
 
 def buscar_lexico(
@@ -105,7 +128,8 @@ def buscar_lexico(
     params = {"q": pregunta, "k": k, "estrategia": estrategia, "solo_vigentes": solo_vigentes}
     try:
         return _filas(sql, params)
-    except psycopg.Error:  # una consulta solo con stopwords produce un tsquery vacío
+    except psycopg.Error as exc:  # p. ej. un tsquery mal formado tras el reemplazo de operadores
+        log.warning("Búsqueda léxica falló, se omite: %s", exc)
         return []
 
 
