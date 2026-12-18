@@ -75,8 +75,9 @@ if pregunta:
             st.markdown(r.texto)
         if r.citas:
             st.subheader("Fuentes citadas")
-            for n, c in enumerate(r.citas, start=1):
-                st.markdown(f"{n}. [{c.referencia}]({c.url_pagina}) — {c.titulo.capitalize()}")
+            # Se conserva el número de fragmento para que coincida con las [n] del texto
+            for n, c in r.fuentes:
+                st.markdown(f"[{n}] [{c.referencia}]({c.url_pagina}) — {c.titulo.capitalize()}")
         st.caption(
             f"{r.modelo} · {r.tokens_entrada:,} tokens de entrada, {r.tokens_salida:,} de salida "
             f"· US$ {r.costo_usd:.4f}"

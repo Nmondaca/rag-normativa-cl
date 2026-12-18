@@ -7,6 +7,8 @@ validarlas: una cita a un fragmento que no se entregó se descarta.
 from __future__ import annotations
 
 import json
+import logging
+import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -15,6 +17,11 @@ import anthropic
 from core.config import get_config
 from rag import prompts
 from rag.retriever import Resultado, recuperar
+
+log = logging.getLogger(__name__)
+
+# Referencias en el texto: [2], [1, 3] o [1][2]
+_REF_TEXTO = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 
 # USD por millón de tokens (entrada, salida). Fuente: precios públicos de Anthropic.
 PRECIOS = {
@@ -32,6 +39,8 @@ class Respuesta:
     citas: list[Resultado]
     recuperados: list[Resultado]
     citas_invalidas: list[int] = field(default_factory=list)
+    # Número de fragmento (1..k) de cada cita, el mismo que el modelo usa como [n] en el texto
+    num_citas: list[int] = field(default_factory=list)
     modelo: str = ""
     tokens_entrada: int = 0
     tokens_salida: int = 0
@@ -40,6 +49,29 @@ class Respuesta:
     def costo_usd(self) -> float:
         entrada, salida = PRECIOS.get(self.modelo, (0.0, 0.0))
         return (self.tokens_entrada * entrada + self.tokens_salida * salida) / 1_000_000
+
+    @property
+    def fuentes(self) -> list[tuple[int, Resultado]]:
+        """Citas con su número de fragmento, para mostrarlas igual que en el texto ([n])."""
+        return list(zip(self.num_citas, self.citas, strict=True))
+
+
+def referencias_en_texto(texto: str) -> list[int]:
+    """Números citados como [n] dentro del texto, en orden de aparición y sin repetir."""
+    nums = (int(n) for grupo in _REF_TEXTO.findall(texto) for n in grupo.split(","))
+    return list(dict.fromkeys(nums))
+
+
+def _citas(datos: dict, n_fragmentos: int) -> tuple[list[int], list[int]]:
+    """Une `citas` con las referencias [n] del texto y separa las válidas de las inválidas.
+
+    El esquema obliga a listar las citas, pero a veces el modelo pone [n] en el texto y olvida
+    agregarlo a la lista (o al revés); se toman ambas fuentes para no perder respaldo.
+    """
+    pedidas = [n for n in datos.get("citas", []) if isinstance(n, int) and not isinstance(n, bool)]
+    todas = list(dict.fromkeys([*pedidas, *referencias_en_texto(datos.get("respuesta", ""))]))
+    validas = [n for n in todas if 1 <= n <= n_fragmentos]
+    return validas, [n for n in todas if n not in validas]
 
 
 def armar_mensaje(pregunta: str, fragmentos: list[Resultado]) -> str:
@@ -54,7 +86,8 @@ def armar_mensaje(pregunta: str, fragmentos: list[Resultado]) -> str:
 
 @lru_cache
 def _cliente() -> anthropic.Anthropic:
-    return anthropic.Anthropic()
+    # Reintentos con espera exponencial ante 429/5xx/cortes de red (los hace el SDK)
+    return anthropic.Anthropic(max_retries=4, timeout=120.0)
 
 
 def generar(
@@ -87,10 +120,11 @@ def generar(
         fallbacks="default",
     )
     uso = (resp.usage.input_tokens, resp.usage.output_tokens)
-    if resp.stop_reason == "refusal":
+
+    def abstencion(texto: str) -> Respuesta:
         return Respuesta(
             pregunta,
-            "El modelo no respondió esta pregunta.",
+            texto,
             True,
             [],
             fragmentos,
@@ -99,17 +133,29 @@ def generar(
             tokens_salida=uso[1],
         )
 
-    texto = next(b.text for b in resp.content if b.type == "text")
-    datos = json.loads(texto)
-    validas = [n for n in dict.fromkeys(datos["citas"]) if 1 <= n <= len(fragmentos)]
-    invalidas = [n for n in datos["citas"] if n not in validas]
+    if resp.stop_reason == "refusal":
+        return abstencion("El modelo no respondió esta pregunta.")
+    if resp.stop_reason == "max_tokens":
+        log.warning("Respuesta truncada por max_tokens (%d tokens de salida)", uso[1])
+        return abstencion("La respuesta quedó incompleta; intenta con una pregunta más acotada.")
+
+    try:
+        texto = next(b.text for b in resp.content if b.type == "text")
+        datos = json.loads(texto)
+        respuesta, abstiene = str(datos["respuesta"]), bool(datos["abstencion"])
+    except (StopIteration, json.JSONDecodeError, KeyError, TypeError) as exc:
+        log.warning("Salida del modelo con formato inesperado: %r", exc)
+        return abstencion("No se pudo interpretar la respuesta del modelo.")
+
+    validas, invalidas = _citas(datos, len(fragmentos))
     return Respuesta(
         pregunta=pregunta,
-        texto=datos["respuesta"],
-        abstencion=bool(datos["abstencion"]),
+        texto=respuesta,
+        abstencion=abstiene,
         citas=[fragmentos[n - 1] for n in validas],
         recuperados=fragmentos,
         citas_invalidas=invalidas,
+        num_citas=validas,
         modelo=resp.model,
         tokens_entrada=uso[0],
         tokens_salida=uso[1],

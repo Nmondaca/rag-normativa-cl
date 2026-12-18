@@ -3,7 +3,7 @@
 import json
 from types import SimpleNamespace
 
-from rag.answer import armar_mensaje, generar
+from rag.answer import armar_mensaje, generar, referencias_en_texto
 from rag.retriever import Resultado
 
 
@@ -79,3 +79,36 @@ def test_rechazo_del_modelo_se_trata_como_abstencion():
     cliente = _ClienteFalso({}, stop_reason="refusal")
     r = generar("¿?", [_frag(1)], client=cliente)
     assert r.abstencion
+
+
+def test_fuentes_conservan_el_numero_de_fragmento():
+    salida = {"respuesta": "Plazo de 30 días [3].", "citas": [3], "abstencion": False}
+    cliente = _ClienteFalso(salida)
+    r = generar("¿Qué plazo?", [_frag(1), _frag(2), _frag(3)], client=cliente)
+    assert [(n, c.chunk_id) for n, c in r.fuentes] == [(3, 3)]
+
+
+def test_une_referencias_del_texto_con_la_lista_de_citas():
+    cliente = _ClienteFalso({"respuesta": "Según [1] y [2, 4].", "citas": [1], "abstencion": False})
+    r = generar("¿?", [_frag(1), _frag(2), _frag(3)], client=cliente)
+    assert r.num_citas == [1, 2]
+    assert r.citas_invalidas == [4]
+
+
+def test_referencias_en_texto():
+    assert referencias_en_texto("A [2], B [1, 3][2] y [x].") == [2, 1, 3]
+
+
+def test_respuesta_truncada_no_rompe():
+    cliente = _ClienteFalso({}, stop_reason="max_tokens")
+    r = generar("¿?", [_frag(1)], client=cliente)
+    assert r.abstencion
+    assert "incompleta" in r.texto
+
+
+def test_json_invalido_se_trata_como_abstencion():
+    cliente = _ClienteFalso({})
+    cliente.salida = None  # json.dumps(None) == "null": no trae las claves esperadas
+    r = generar("¿?", [_frag(1)], client=cliente)
+    assert r.abstencion
+    assert r.recuperados
